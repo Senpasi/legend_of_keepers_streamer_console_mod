@@ -1,0 +1,4 @@
+# ConsoleMod RVA table. Key = SHA-256 of GameAssembly.dll (lowercase hex).
+# update_rva = RVA of SaveManager.Update (VA - image base 0x10000000).
+# Regenerate after a game update with dump_offset.ps1.
+sha256=8b1d5a619fdefb9b75693bfd94efacdbe548a02e954a8402da88e36367881ee9 update_rva=003EA780
