@@ -1,5 +1,6 @@
 #include "event_dispatcher.h"
 #include "event_parser.h"
+#include "json_util.h"
 #include "log.h"
 #include <unordered_map>
 #include <deque>
@@ -24,6 +25,25 @@ static bool g_inited = false;
 
 // Сколько кадров максимум ждём готовности матча (60fps -> ~30с). Свыше - отбрасываем.
 static const int MAX_FRAMES = 1800;
+
+// Простые JSON-обёртки для авто-ответов диспетчера (см. handlers.cpp
+// где есть полноценный jsonEsc для строк пользователя).
+static std::string jsonErr(const std::string& cmd, const std::string& msg)
+{
+    std::string out = "{\"cmd\":";
+    out += EventJson::qstr(cmd);
+    out += ",\"ok\":false,\"error\":";
+    out += EventJson::qstr(msg);
+    out += "}";
+    return out;
+}
+static std::string jsonOk(const std::string& cmd)
+{
+    std::string out = "{\"cmd\":";
+    out += EventJson::qstr(cmd);
+    out += ",\"ok\":true}";
+    return out;
+}
 
 void init()
 {
@@ -71,7 +91,7 @@ void pumpOnce()
         else
         {
             Log::warn("bad event payload: %s", raw ? raw : "(null)");
-            sendResponse("ERR:bad_format");
+            sendResponse(jsonErr("", "bad_format"));
         }
         delete[] raw; // коннектор аллоцирует через new char[]
         raw = nullptr;
@@ -87,7 +107,7 @@ void pumpOnce()
         if (h == g_handlers.end())
         {
             Log::warn("unknown event: %s", it.ev.name.c_str());
-            sendResponse("ERR:unknown:" + it.ev.name);
+            sendResponse(jsonErr(it.ev.name, "unknown_command"));
             continue;
         }
 
@@ -101,22 +121,29 @@ void pumpOnce()
             if (it.frames > MAX_FRAMES)
             {
                 Log::warn("event %s dropped (timeout waiting for match)", it.ev.name.c_str());
-                sendResponse("ERR:timeout:" + it.ev.name);
+                sendResponse(jsonErr(it.ev.name, "timeout_waiting_for_match"));
             }
             else
             {
                 keep.push_back(it);
             }
         }
+        else if (o == Outcome::Responded)
+        {
+            // handler сам отправил JSON-ответ через sendResponse() -
+            // диспетчер ничего не добавляет.
+            (void)err;
+        }
         else
         {
             if (err && *err)
-                sendResponse("ERR:" + std::string(err));
+                sendResponse(jsonErr(it.ev.name, err));
             else
-                sendResponse("OK:" + it.ev.name);
+                sendResponse(jsonOk(it.ev.name));
         }
     }
     g_pending.swap(keep);
 }
 
 } // namespace EventDispatcher
+

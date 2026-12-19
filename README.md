@@ -10,9 +10,10 @@
 (Senpasi). Мод работает как нативная DLL и напрямую ходит в IL2CPP-структуры
 игры через `il2cpp` API — без Harmony, BepInEx и MelonLoader.
 
-> **Статус:** ранняя альфа. Пока реализована только одна осмысленная команда —
-> `add_monster` (добавление именованного монстра в инвентарь/гарнизон).
-> Инфраструктура для новых команд готова и расширяется одним обработчиком
+> **Статус:** ранняя альфа. Реализованы `add_monster`, `ping` и полный набор
+> инспекционных команд `list_*` (монстры игрока, ловушки, ресурсы, босс,
+> каталог игры). Ответы в консоль — **валидный JSON** (по одному документу
+> на событие). Инфраструктура для новых команд расширяется одним обработчиком
 > в `src/handlers.cpp`.
 
 ---
@@ -20,29 +21,59 @@
 ## Возможности
 
 ### Сейчас
-| Команда        | Аргументы                                                                                                                                                       | Описание                                                                                                                                       |
-|----------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------|
-| `ping`         | —                                                                                                                                                               | Проверка связи (логирует `ping from console`).                                                                                                  |
-| `add_monster`  | `name=<строка>` — имя монстра<br>`type=<int>` — фильтр по типу `Monster.type`<br>`id=<int>` — конкретный id (переопределяет рандом)<br>`seed=<int>` — детерминированный выбор (для отладки/повторов)<br>`level=<int>` — уровень<br>`fromStartingDeck=<0\|1>` — помечать как стартовую колоду | Собирает валидных монстров из `GameModel.monsterList` (пропуская `id==0` и `wip==true`), выбирает случайного (или по `id`/`seed`), вызывает `SaveManager.AddNewMonsterInInventoryFromId(id, fromStartingDeck, level)` и переименоывает получившуюся карточку. |
+| Команда        | Аргументы                                                                                                                                                                                                                                       | Описание |
+|----------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|----------|
+| `ping`         | — | Проверка связи. Диспетчер отвечает `{"cmd":"ping","ok":true}`. |
+| `add_monster`  | `name=<строка>` — имя монстра<br>`type=<int>` — фильтр по типу `Monster.type`<br>`id=<int>` — конкретный id (переопределяет рандом)<br>`seed=<int>` — детерминированный выбор (для отладки/повторов)<br>`level=<int>` — уровень<br>`fromStartingDeck=<0\|1>` — помечать как стартовую колоду | Собирает валидных монстров из `GameModel.monsterList` (пропуская `id==0` и `wip==true`), выбирает случайного (или по `id`/`seed`), вызывает `SaveManager.AddNewMonsterInInventoryFromId(id, fromStartingDeck, level)` и переименовывает получившуюся карточку. |
+| `list_monsters`  | `scope=inv\|stock\|all` (по умолчанию `all`) | Карточки монстров игрока (инвентарь и/или гарнизон): id, имя, вид, тип, стихия, уровень, мораль (текущая и максимум, для карточки), HP, сила, броня, флаги `startingDeck/injured/locked/burnout/rare`. |
+| `list_traps`     | `scope=inv\|stock\|all` (по умолчанию `all`) | Карточки ловушек игрока: id, имя, уровень, флаги `startingDeck/injured/locked/rare`. |
+| `list_resources` | — | Ресурсы и прогресс: `classId`, текущие день/год, `gold`, `blood`, `tears`, `fragments`, `arcanePoints`. |
+| `list_master`    | — | Текущий босс (управляющий): уровень, опыт, доступные очки талантов, его характеристики (имя, вид, id, тип, HP, мораль, сила, броня). |
+| `list_catalog`   | `kind=monsters\|traps\|all` (по умолчанию `all`)<br>`filter=<int>` — фильтр по типу монстра (только для монстров) | Полный каталог валидных прототипов игры (`id!=0 && !wip`) — то, что можно добавить/изучить. Полезно ИИ-модам и обогащению контекста консоли. |
 
-### Формат события
+### Формат события (console → game)
 Мод получает события из консоли как plain-text:
 ```
 add_monster;name=Vasia
 add_monster;name=Толя;type=3;level=5
 add_monster;name=Kliksha;id=42;fromStartingDeck=1
+list_monsters;scope=stock
+list_catalog;kind=traps
 ping
 ```
 Первый сегмент — имя обработчика, дальше пары `ключ=значение`, разделённые `;`.
 Парсер: `src/event_parser.cpp`, внутреннее представление — `struct Event` (`src/event.h`).
 
+### Формат ответа (game → console)
+**Каждый ответ — один валидный JSON-документ**, отправляемый одним `WriteFile`
+в `\\.\pipe\game-event-pipe-response`. Строки пользователя (например, имена
+монстров) экранируются по RFC 8259; UTF-8 (включая кириллицу) идёт как есть.
+
+Примеры:
+```json
+{"cmd":"ping","ok":true}
+{"cmd":"add_monster","ok":true,"monsterId":42,"name":"Vasia: the Great","scope":"inventory"}
+{"cmd":"list_monsters","scope":"all","counts":{"inventory":1,"stock":2},"monsters":[...]}
+{"cmd":"list_resources","ok":true,"classId":6,"day":3,"year":1,"gold":120,"blood":40,"tears":15,"fragments":2,"arcanePoints":3}
+{"cmd":"list_master","ok":true,"master":{"level":5,"xp":1200,"availableTalentPoints":3,"name":"Clort","species":"Enchantress","monsterId":100,"type":6,"life":250.0,"maxLife":250.0,"morale":40.0,"maxMorale":40.0,"power":12.0,"armor":0.0}}
+{"cmd":"list_catalog","kind":"all","filterType":-1,"counts":{"monsters":312,"traps":170},"entries":[...]}
+```
+Ошибки и неизвестные команды тоже JSON:
+```json
+{"cmd":"list_monsters","ok":false,"error":"Player null"}
+{"cmd":"foo","ok":false,"error":"unknown_command"}
+{"cmd":"","ok":false,"error":"bad_format"}
+```
+
+Авто-ответ диспетчера (`{"cmd":...,"ok":true|false,...}`) покрывает `ping`
+и служебные ошибки; хендлеры, которые хотят отдать богатый payload, возвращают
+`Outcome::Responded` и пишут в `sendResponse()` сами.
+
 ### В планах
 - `ingure_rnd_monster`, `rename_monster`, `heal_monster` — работа с уже заведёнными карточками.
-- `add_trap` / `brake_trap` — аналогично с `Stock`/ловушками.
-- `give_resources` — выдача золота/слез
+- `add_trap` / `brake_trap` — аналогично с ловушками.
+- `give_resources` — выдача золота/слез.
 - `set_morale` — мотивация гарнизона.
-- `list_*` — инспекция текущего сейва (для обогащения контекста консоли и ИИ-модов).
-- Ответы обратно в консоль (сейчас канал для этого уже есть, но хендлеры его не пишут, только лог).
 
 ---
 
@@ -93,10 +124,11 @@ PowerShell для `build.ps1`.
 ### Структура
 ```
 src/
-├─ handlers.cpp              # регистрация и реализации команд (add_monster, ping)
+├─ handlers.cpp              # регистрация и реализации команд (add_monster, ping, list_*)
 ├─ event.h                   # структура Event + хелперы getArg/Int/Bool
 ├─ event_parser.{h,cpp}      # парсер "name;key=val;key=val"
 ├─ event_dispatcher.{h,cpp}  # очередь событий, реестр хендлеров, Outcome
+├─ json_util.h               # мини-хелперы для ручной генерации JSON (без внешних либ)
 ├─ il2cpp_api.{h,cpp}        # обёртка над il2cpp-экспортами (getImage, methodFromName, invoke…)
 ├─ pump.{h,cpp}              # MinHook-хук SaveManager.Update → pumpOnce() каждый кадр
 ├─ worker.{h,cpp}            # фоновый тред инициализации/стопа
@@ -114,8 +146,10 @@ src/
    (на x86 — `__cdecl`, т.к. il2cpp так компилирует managed-методы). Каждый
    кадр хук дергает `EventDispatcher::pumpOnce()`.
 3. `pumpOnce()` выгребает одно событие из очереди коннектора, ищет хендлер
-   по имени, вызывает. Возврат `Outcome::Retry` оставляет событие в очереди
-   на следующий кадр (например, если `currentSave` ещё `null`).
+   по имени, вызывает. Возврат:
+   - `Outcome::Retry`    — оставить событие в очереди на следующий кадр;
+   - `Outcome::Responded`— хендлер сам написал JSON-ответ;
+   - `Outcome::Done`     — диспетчер отдаёт короткий `{"cmd":...,"ok":true|false}`.
 4. Хендлеры работают над managed-объектами через `Il2Cpp::invoke` /
    `fieldAddrRaw` — см. константы `OFF_*` в `src/handlers.cpp`.
    Смещения взяты из **Il2CppInspector dump** Assembly-CSharp и перечислены
@@ -155,7 +189,6 @@ dump и обнови константы `OFF_*` / `ConsoleMod_offsets.txt`.
 - **`name` в UTF-8.** `Il2Cpp::newString` принимает UTF-8; парсер событий
   **не поддерживает экранирование** `;` и `=` внутри значений аргументов —
   следи за этим на стороне консоли.
-- **Ответов в консоль пока нет**, только лог (канал для ответа уже создан).
 
 ---
 
