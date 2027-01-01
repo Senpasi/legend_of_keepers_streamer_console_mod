@@ -30,6 +30,9 @@
 | `list_resources` | — | Ресурсы и прогресс: `classId`, текущие день/год, `gold`, `blood`, `tears`, `fragments`, `arcanePoints`. |
 | `list_master`    | — | Текущий босс (управляющий): уровень, опыт, доступные очки талантов, его характеристики (имя, вид, id, тип, HP, мораль, сила, броня). |
 | `list_catalog`   | `kind=monsters\|traps\|all` (по умолчанию `all`)<br>`filter=<int>` — фильтр по типу монстра (только для монстров) | Полный каталог валидных прототипов игры (`id!=0 && !wip`) — то, что можно добавить/изучить. Полезно ИИ-модам и обогащению контекста консоли. |
+| `burnout_monster` | `weeks=<int>` (1..52, по умолчанию `1`)<br>`cardId=<int>` / `name=<строка>` — конкретная карточка<br>`seed=<int>` — детерминированный выбор<br>`scope=inv\|stock\|all` | Ставит монстра в выгорание (`MonsterCard.SetInBurnout(weeks)`): выводит из строя на N недель (`inBurnout`/`locked=true`, `lockedTimeRemaining=weeks`). Без таргета — случайный из ещё не выгоревших. |
+| `out_of_burnout_monster` | `cardId=<int>` / `name=<строка>`<br>`seed=<int>`<br>`scope=...` | Снимает выгорание (`MonsterCard.OutOfBurnout()` + немедленная разблокировка): `inBurnout/locked=false`, `motivation=maxMotivation`. Без таргета — случайный из выгоревших. |
+| `rename_monster` | `name=<новое имя>` (обязательно)<br>`cardId=<int>` / `name=<текущее>` — кого | Переименовывает карточку монстра (пишет `Monster.firstName`, ставит `renamed=1`). Таргет обязателен. |
 
 ### Формат события (console → game)
 Мод получает события из консоли как plain-text:
@@ -70,9 +73,8 @@ ping
 `Outcome::Responded` и пишут в `sendResponse()` сами.
 
 ### В планах
-- `ingure_rnd_monster`, `rename_monster`, `heal_monster` — работа с уже заведёнными карточками.
 - `add_trap` / `brake_trap` — аналогично с ловушками.
-- `give_resources` — выдача золота/слез.
+- `give_resources` — выдача золота/крови/слез.
 - `set_morale` — мотивация гарнизона.
 
 ---

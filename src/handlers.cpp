@@ -46,6 +46,7 @@ static const uint32_t OFF_CARD_MONSTER     = 0x10; // Monster*
 static const uint32_t OFF_CARD_TRAP        = 0x14; // Trap*
 static const uint32_t OFF_CARD_LOCKED      = 0x1C; // bool
 static const uint32_t OFF_CARD_INJURED     = 0x1D; // bool
+static const uint32_t OFF_CARD_LOCKEDTIME  = 0x20; // int (недель осталось)
 static const uint32_t OFF_CARD_STARTING    = 0x25; // bool
 // --- MonsterCard ---
 static const uint32_t OFF_MCARD_MOTIVATION = 0x2C; // int
@@ -82,12 +83,15 @@ static const uint32_t OFF_MSTR_TALENTS     = 0x1C; // int (availableTalentPoints
 static const int LIST_CAP = 4096;
 
 // ============================================================
-// Мелкие ридеры полей по смещению (Boehm non-moving => стабильно).
+// Мелкие ридеры/сеттеры полей по смещению (Boehm non-moving => стабильно).
 // ============================================================
 static int      getInt  (void* o, uint32_t off) { return o ? *(int*)     ((char*)o + off) : 0; }
 static uint64_t getU64  (void* o, uint32_t off) { return o ? *(uint64_t*)((char*)o + off) : 0; }
 static float    getFlt  (void* o, uint32_t off) { return o ? *(float*)   ((char*)o + off) : 0.f; }
 static int      getBool (void* o, uint32_t off) { return o ? (int)*(int8_t*)((char*)o + off) : 0; }
+
+static void setInt (void* o, uint32_t off, int v)  { if (o) *(int*)    ((char*)o + off) = v; }
+static void setBool(void* o, uint32_t off, bool v) { if (o) *(int8_t*) ((char*)o + off) = v ? 1 : 0; }
 
 // managed System.String (UTF-16) -> UTF-8 в буфер.
 static void readUtf16ToUtf8(const Il2CppString* s, char* out, size_t cap)
@@ -197,6 +201,114 @@ static void* listLast(void* list)
 }
 
 // ============================================================
+// Хелперы таргетинга/рандома для burnout/heal/rename.
+// ============================================================
+static void* monsterPtrOf(void* card) { return card ? *(void**)((char*)card + OFF_CARD_MONSTER) : nullptr; }
+
+// Сравнение имён: латиница регистронезависимо, остальные байты (UTF-8) побайтово.
+static bool nameIE(const char* a, const char* b)
+{
+    if (!a || !b) return false;
+    auto lo = [](char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; };
+    for (; *a && *b; ++a, ++b) if (lo(*a) != lo(*b)) return false;
+    return *a == 0 && *b == 0;
+}
+static bool cardNameMatches(void* card, const char* want)
+{
+    void* mon = monsterPtrOf(card);
+    if (!mon) return false;
+    return nameIE(strField(mon, OFF_MON_FIRSTNAME).c_str(), want)
+        || nameIE(strField(mon, OFF_MON_NAME).c_str(), want);
+}
+
+struct CardRef { void* card; const char* scope; };
+static const int COLLECT_CAP = 512;
+
+// Собирает карточки монстров (inventory -> stock) c учётом scope. Возвращает число.
+static int collectMonsterCards(void* save, const char* scope, CardRef* out, int cap)
+{
+    std::string s(scope ? scope : "all");
+    bool doInv = (s == "inv"   || s == "all");
+    bool doStk = (s == "stock" || s == "all");
+    int n = 0;
+
+    struct { bool on; void* cont; const char* tag; } parts[2] =
+    {
+        { doInv, save ? *(void**)((char*)save + OFF_SAVE_INVENTORY) : nullptr, "inventory" },
+        { doStk, save ? *(void**)((char*)save + OFF_SAVE_STOCK)     : nullptr, "stock"     }
+    };
+
+    for (int p = 0; p < 2; ++p)
+    {
+        if (!parts[p].on) continue;
+        void* lst = monsterListOf(parts[p].cont);
+        if (!lst) continue;
+        MethodInfo* gi = getItemMethod(lst);
+        int cnt = listCountClamp(lst);
+        for (int i = 0; gi && i < cnt && n < cap; ++i)
+        {
+            void* c = listItem(lst, gi, i);
+            if (c) { out[n].card = c; out[n].scope = parts[p].tag; ++n; }
+        }
+    }
+    return n;
+}
+
+// Разбор явного таргета: cardId (приоритет) или поиск по имени.
+// 1 = найдено, 0 = таргет не задан, -1 = задан и не найден (*errOut set).
+static int resolveTargetedCard(void* save, int cardId, const char* name,
+                               const char** errOut, void** cardOut, const char** scopeOut)
+{
+    *cardOut = nullptr; *scopeOut = "all";
+    if (cardId < 0 && !(name && name[0])) return 0;
+
+    CardRef arr[COLLECT_CAP];
+    int n = collectMonsterCards(save, "all", arr, COLLECT_CAP);
+
+    if (cardId >= 0)
+    {
+        for (int i = 0; i < n; ++i)
+            if (getInt(arr[i].card, OFF_CARD_ID) == cardId)
+            { *cardOut = arr[i].card; *scopeOut = arr[i].scope; return 1; }
+        if (errOut) *errOut = "monster_card_not_found";
+        return -1;
+    }
+
+    for (int i = 0; i < n; ++i)
+        if (cardNameMatches(arr[i].card, name))
+        { *cardOut = arr[i].card; *scopeOut = arr[i].scope; return 1; }
+
+    if (errOut) *errOut = "monster_not_found";
+    return -1;
+}
+
+// Детермин-рандом как в add_monster: seed -> хэш, иначе rand().
+static int pickIndex(int n, int seedArg)
+{
+    static bool seeded = false;
+    if (!seeded) { srand((unsigned)time(nullptr)); seeded = true; }
+    unsigned r = (seedArg >= 0)
+        ? (unsigned)(((unsigned long long)(unsigned)seedArg * 2654435761u) & 0xFFFFFFFFu)
+        : (unsigned)rand();
+    return (int)(r % (unsigned)n);
+}
+
+// Вызов managed-метода инстанса MonsterCard с 0/1 int-параметром.
+// false, если метод не найден или бросил исключение (*excOut).
+static bool invokeCardVoid(void* card, const char* mname, int nParams, int32_t intArg, void** excOut)
+{
+    if (excOut) *excOut = nullptr;
+    Il2CppClass* cls = card ? Il2Cpp::objectGetClass(card) : nullptr;
+    MethodInfo* m = cls ? Il2Cpp::methodFromName(cls, mname, nParams) : nullptr;
+    if (!m) return false;
+    void* params[1] = { &intArg };
+    void* exc = nullptr;
+    Il2Cpp::invoke(m, card, nParams ? params : nullptr, &exc);
+    if (excOut) *excOut = exc;
+    return !exc;
+}
+
+// ============================================================
 // Формирование JSON-объектов.
 // ============================================================
 static void pushMonsterJson(std::string& out, const char* scope, int idx, void* card, bool first)
@@ -220,11 +332,11 @@ static void pushMonsterJson(std::string& out, const char* scope, int idx, void* 
     out += ",\"maxMorale\":";    out += EventJson::fnum(getFlt(mon, OFF_CO_MAXMORALE));
     out += ",\"power\":";        out += EventJson::fnum(getFlt(mon, OFF_CO_POWER));
     out += ",\"armor\":";        out += EventJson::fnum(getFlt(mon, OFF_CO_ARMOR));
-    out += ",\"startingDeck\":"; out += EventJson::boolean(getBool(card, OFF_CARD_STARTING));
-    out += ",\"injured\":";      out += EventJson::boolean(getBool(card, OFF_CARD_INJURED));
-    out += ",\"locked\":";       out += EventJson::boolean(getBool(card, OFF_CARD_LOCKED));
-    out += ",\"burnout\":";      out += EventJson::boolean(getBool(card, OFF_MCARD_BURNOUT));
-    out += ",\"rare\":";         out += EventJson::boolean(getBool(mon, OFF_MON_RARE));
+    out += ",\"startingDeck\":"; out += EventJson::boolean(getBool(card, OFF_CARD_STARTING) != 0);
+    out += ",\"injured\":";      out += EventJson::boolean(getBool(card, OFF_CARD_INJURED) != 0);
+    out += ",\"locked\":";       out += EventJson::boolean(getBool(card, OFF_CARD_LOCKED) != 0);
+    out += ",\"burnout\":";      out += EventJson::boolean(getBool(card, OFF_MCARD_BURNOUT) != 0);
+    out += ",\"rare\":";         out += EventJson::boolean(getBool(mon, OFF_MON_RARE) != 0);
     out += "}";
 }
 
@@ -238,10 +350,10 @@ static void pushTrapJson(std::string& out, const char* scope, int idx, void* car
     out += ",\"name\":";         out += EventJson::qstr(strField(tr, OFF_TRAP_NAME));
     out += ",\"trapId\":";       out += std::to_string(getInt(tr, OFF_TRAP_ID));
     out += ",\"lvl\":";          out += std::to_string(getInt(tr, OFF_TRAP_LVL));
-    out += ",\"startingDeck\":"; out += EventJson::boolean(getBool(card, OFF_CARD_STARTING));
-    out += ",\"injured\":";      out += EventJson::boolean(getBool(card, OFF_CARD_INJURED));
-    out += ",\"locked\":";       out += EventJson::boolean(getBool(card, OFF_CARD_LOCKED));
-    out += ",\"rare\":";         out += EventJson::boolean(getBool(tr, OFF_TRAP_RARE));
+    out += ",\"startingDeck\":"; out += EventJson::boolean(getBool(card, OFF_CARD_STARTING) != 0);
+    out += ",\"injured\":";      out += EventJson::boolean(getBool(card, OFF_CARD_INJURED) != 0);
+    out += ",\"locked\":";       out += EventJson::boolean(getBool(card, OFF_CARD_LOCKED) != 0);
+    out += ",\"rare\":";         out += EventJson::boolean(getBool(tr, OFF_TRAP_RARE) != 0);
     out += "}";
 }
 
@@ -395,7 +507,7 @@ static Outcome handlePing(const Event& ev, const char** errOut)
 }
 
 // ============================================================
-// list_monsters[;scope=inv|stock|all][;detailed=0|1]
+// list_monsters[;scope=inv|stock|all]
 // ============================================================
 static Outcome handleListMonsters(const Event& ev, const char** errOut)
 {
@@ -590,7 +702,7 @@ static Outcome handleListCatalog(const Event& ev, const char** errOut)
             monArr += ",\"name\":";     monArr += EventJson::qstr(strField(mon, OFF_MON_NAME));
             monArr += ",\"type\":";     monArr += std::to_string(type);
             monArr += ",\"lvl\":";      monArr += std::to_string(getInt(mon, OFF_MON_LVL));
-            monArr += ",\"rare\":";     monArr += EventJson::boolean(getBool(mon, OFF_MON_RARE));
+            monArr += ",\"rare\":";     monArr += EventJson::boolean(getBool(mon, OFF_MON_RARE) != 0);
             monArr += "}";
             mFirst = false; ++nMon;
         }
@@ -613,7 +725,7 @@ static Outcome handleListCatalog(const Event& ev, const char** errOut)
             trapArr += ",\"id\":";   trapArr += std::to_string(id);
             trapArr += ",\"name\":"; trapArr += EventJson::qstr(strField(tr, OFF_TRAP_NAME));
             trapArr += ",\"lvl\":";  trapArr += std::to_string(getInt(tr, OFF_TRAP_LVL));
-            trapArr += ",\"rare\":"; trapArr += EventJson::boolean(getBool(tr, OFF_TRAP_RARE));
+            trapArr += ",\"rare\":"; trapArr += EventJson::boolean(getBool(tr, OFF_TRAP_RARE) != 0);
             trapArr += "}";
             tFirst = false; ++nTrap;
         }
@@ -631,6 +743,165 @@ static Outcome handleListCatalog(const Event& ev, const char** errOut)
     return Outcome::Responded;
 }
 
+// ============================================================
+// burnout_monster[;weeks=N][;cardId=N|name=<имя>][;seed=N][;scope=inv|stock|all]
+// MonsterCard.SetInBurnout(weeks): inBurnout/locked=true, lockedTimeRemaining=weeks.
+// Без явного таргета - случайный из ещё НЕ выгоревших.
+// ============================================================
+static Outcome handleBurnoutRnd(const Event& ev, const char** errOut)
+{
+    Log::info("burnout_monster ENTER");
+    void* save = resolveCurrentSave(errOut);
+    if (!save) return Outcome::Retry;
+
+    int weeks = ev.getArgInt("weeks", 1);
+    if (weeks < 1)  weeks = 1;
+    if (weeks > 52) weeks = 52;
+
+    void* card = nullptr; const char* scope = "all";
+    int r = resolveTargetedCard(save, ev.getArgInt("cardId", -1), ev.getArg("name", ""),
+                                errOut, &card, &scope);
+    if (r < 0) return Outcome::Done;
+
+    if (r == 0)
+    {
+        CardRef arr[COLLECT_CAP];
+        int n = collectMonsterCards(save, ev.getArg("scope", "all"), arr, COLLECT_CAP);
+        CardRef cand[COLLECT_CAP]; int cn = 0;
+        for (int i = 0; i < n; ++i)
+            if (!getBool(arr[i].card, OFF_MCARD_BURNOUT))
+                cand[cn++] = arr[i];
+        if (cn == 0) { if (errOut) *errOut = "no eligible monster to burnout"; return Outcome::Done; }
+
+        int k = pickIndex(cn, ev.getArgInt("seed", -1));
+        card  = cand[k].card;
+        scope = cand[k].scope;
+    }
+
+    void* exc = nullptr;
+    if (!invokeCardVoid(card, "SetInBurnout", 1, (int32_t)weeks, &exc) || exc)
+    { if (errOut) *errOut = "SetInBurnout not found/threw"; return Outcome::Done; }
+
+    void* mon = monsterPtrOf(card);
+    Log::info("burnout_monster: cardId=%d weeks=%d", getInt(card, OFF_CARD_ID), weeks);
+
+    std::string out = "{\"cmd\":\"burnout_monster\",\"ok\":true";
+    out += ",\"cardId\":";     out += std::to_string(getInt(card, OFF_CARD_ID));
+    out += ",\"monsterId\":";  out += std::to_string((unsigned long long)getU64(mon, OFF_MON_ID));
+    out += ",\"name\":";       out += EventJson::qstr(strField(mon, OFF_MON_FIRSTNAME));
+    out += ",\"species\":";    out += EventJson::qstr(strField(mon, OFF_MON_NAME));
+    out += ",\"scope\":";      out += EventJson::qstr(scope);
+    out += ",\"weeks\":";      out += std::to_string(weeks);
+    out += "}";
+    EventDispatcher::sendResponse(out);
+    return Outcome::Responded;
+}
+
+// ============================================================
+// out_of_burnout_monster[;cardId=N|name=<имя>][;seed=N][;scope=...]
+// MonsterCard.OutOfBurnout() + немедленная разблокировка
+// (locked=false, lockedTimeRemaining=0), чтобы не ждать недельного тика.
+// Без явного таргета - случайный из выгоревших.
+// ============================================================
+static Outcome handleOutOfBurnout(const Event& ev, const char** errOut)
+{
+    Log::info("out_of_burnout_monster ENTER");
+    void* save = resolveCurrentSave(errOut);
+    if (!save) return Outcome::Retry;
+
+    void* card = nullptr; const char* scope = "all";
+    int r = resolveTargetedCard(save, ev.getArgInt("cardId", -1), ev.getArg("name", ""),
+                                errOut, &card, &scope);
+    if (r < 0) return Outcome::Done;
+
+    if (r == 0)
+    {
+        CardRef arr[COLLECT_CAP];
+        int n = collectMonsterCards(save, ev.getArg("scope", "all"), arr, COLLECT_CAP);
+        CardRef cand[COLLECT_CAP]; int cn = 0;
+        for (int i = 0; i < n; ++i)
+            if (getBool(arr[i].card, OFF_MCARD_BURNOUT))
+                cand[cn++] = arr[i];
+        if (cn == 0) { if (errOut) *errOut = "no monster in burnout"; return Outcome::Done; }
+
+        int k = pickIndex(cn, ev.getArgInt("seed", -1));
+        card  = cand[k].card;
+        scope = cand[k].scope;
+    }
+
+    bool wasBurnout = getBool(card, OFF_MCARD_BURNOUT) != 0;
+
+    void* exc = nullptr;
+    if (!invokeCardVoid(card, "OutOfBurnout", 0, 0, &exc) || exc)
+    { if (errOut) *errOut = "OutOfBurnout not found/threw"; return Outcome::Done; }
+
+    // Managed-метод чистит только inBurnout/motivation; разблокировку делаем сами,
+    // иначе монстр останется locked до DecreaseCardsLockedTimeRemaining (тик раз в неделю).
+    setBool(card, OFF_CARD_LOCKED, false);
+    setInt (card, OFF_CARD_LOCKEDTIME, 0);
+
+    void* mon = monsterPtrOf(card);
+    Log::info("out_of_burnout_monster: cardId=%d motivation=%d",
+              getInt(card, OFF_CARD_ID), getInt(card, OFF_MCARD_MOTIVATION));
+
+    std::string out = "{\"cmd\":\"out_of_burnout_monster\",\"ok\":true";
+    out += ",\"cardId\":";     out += std::to_string(getInt(card, OFF_CARD_ID));
+    out += ",\"monsterId\":";  out += std::to_string((unsigned long long)getU64(mon, OFF_MON_ID));
+    out += ",\"name\":";       out += EventJson::qstr(strField(mon, OFF_MON_FIRSTNAME));
+    out += ",\"species\":";    out += EventJson::qstr(strField(mon, OFF_MON_NAME));
+    out += ",\"scope\":";      out += EventJson::qstr(scope);
+    out += ",\"wasBurnout\":"; out += EventJson::boolean(wasBurnout);
+    out += ",\"motivation\":"; out += std::to_string(getInt(card, OFF_MCARD_MOTIVATION));
+    out += "}";
+    EventDispatcher::sendResponse(out);
+    return Outcome::Responded;
+}
+
+// ============================================================
+// rename_monster;name=<новое имя>[;cardId=N|oldName=<текущее имя>]
+// Пишет Monster.firstName + renamed=1 (как в add_monster).
+// Таргет обязателен: cardId (приоритет) или oldName.
+// Дубликаты имён допустимы (в игре они и так бывают).
+// ============================================================
+static Outcome handleRenameMonster(const Event& ev, const char** errOut)
+{
+    Log::info("rename_monster ENTER");
+    void* save = resolveCurrentSave(errOut);
+    if (!save) return Outcome::Retry;
+
+    const char* newName = ev.getArg("name", "");
+    if (!newName || !newName[0]) { if (errOut) *errOut = "rename_monster requires name"; return Outcome::Done; }
+
+    void* card = nullptr; const char* scope = "all";
+    int r = resolveTargetedCard(save, ev.getArgInt("cardId", -1), ev.getArg("oldName", ""),
+                                errOut, &card, &scope);
+    if (r < 0) return Outcome::Done;
+    if (r == 0) { if (errOut) *errOut = "rename_monster requires cardId or oldName"; return Outcome::Done; }
+
+    void* mon = monsterPtrOf(card);
+    if (!mon) { if (errOut) *errOut = "card has no monster"; return Outcome::Done; }
+
+    std::string oldName = strField(mon, OFF_MON_FIRSTNAME);
+
+    Il2CppString* nm = Il2Cpp::newString(newName);
+    if (!nm) { if (errOut) *errOut = "newString failed"; return Outcome::Done; }
+    *(Il2CppString**)((char*)mon + OFF_MON_FIRSTNAME) = nm;
+    setInt(mon, OFF_MON_RENAMED, 1);
+
+    Log::info("rename_monster: cardId=%d '%s' -> '%s'",
+              getInt(card, OFF_CARD_ID), oldName.c_str(), newName);
+
+    std::string out = "{\"cmd\":\"rename_monster\",\"ok\":true";
+    out += ",\"cardId\":";    out += std::to_string(getInt(card, OFF_CARD_ID));
+    out += ",\"monsterId\":"; out += std::to_string((unsigned long long)getU64(mon, OFF_MON_ID));
+    out += ",\"oldName\":";   out += EventJson::qstr(oldName);
+    out += ",\"newName\":";   out += EventJson::qstr(newName);
+    out += ",\"scope\":";     out += EventJson::qstr(scope);
+    out += "}";
+    EventDispatcher::sendResponse(out);
+    return Outcome::Responded;
+}
+
 namespace Handlers {
 
 void registerAll()
@@ -642,6 +913,9 @@ void registerAll()
     EventDispatcher::addHandler("list_resources", (HandlerFn)&handleListResources);
     EventDispatcher::addHandler("list_master",    (HandlerFn)&handleListMaster);
     EventDispatcher::addHandler("list_catalog",   (HandlerFn)&handleListCatalog);
+    EventDispatcher::addHandler("burnout_monster",    (HandlerFn)&handleBurnoutRnd);
+    EventDispatcher::addHandler("out_of_burnout_monster", (HandlerFn)&handleOutOfBurnout);
+    EventDispatcher::addHandler("rename_monster",         (HandlerFn)&handleRenameMonster);
     Log::info("handlers registered");
 }
 
