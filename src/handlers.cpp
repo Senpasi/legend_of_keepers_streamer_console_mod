@@ -47,6 +47,7 @@ static const uint32_t OFF_CARD_TRAP        = 0x14; // Trap*
 static const uint32_t OFF_CARD_LOCKED      = 0x1C; // bool
 static const uint32_t OFF_CARD_INJURED     = 0x1D; // bool
 static const uint32_t OFF_CARD_LOCKEDTIME  = 0x20; // int (недель осталось)
+static const uint32_t OFF_CARD_VOCATIONAL  = 0x24; // bool (training after lock)
 static const uint32_t OFF_CARD_STARTING    = 0x25; // bool
 // --- MonsterCard ---
 static const uint32_t OFF_MCARD_MOTIVATION = 0x2C; // int
@@ -526,7 +527,7 @@ static Outcome handleListMonsters(const Event& ev, const char** errOut)
     MethodInfo* mI = getItemMethod(invList);
     MethodInfo* mS = getItemMethod(stockList);
 
-    std::string out = "{\"cmd\":\"list_monsters\",\"scope\":";
+    std::string out = "{\"cmd\":\"list_monsters\",\"action\":\"context\",\"scope\":";
     out += EventJson::qstr(scope);
     out += ",\"counts\":{\"inventory\":" + std::to_string(nI) + ",\"stock\":" + std::to_string(nS) + "}";
     out += ",\"monsters\":[";
@@ -567,7 +568,7 @@ static Outcome handleListTraps(const Event& ev, const char** errOut)
     MethodInfo* mI = getItemMethod(invList);
     MethodInfo* mS = getItemMethod(stockList);
 
-    std::string out = "{\"cmd\":\"list_traps\",\"scope\":";
+    std::string out = "{\"cmd\":\"list_traps\",\"action\":\"context\",\"scope\":";
     out += EventJson::qstr(scope);
     out += ",\"counts\":{\"inventory\":" + std::to_string(nI) + ",\"stock\":" + std::to_string(nS) + "}";
     out += ",\"traps\":[";
@@ -600,7 +601,7 @@ static Outcome handleListResources(const Event& ev, const char** errOut)
     void* player = *(void**)((char*)save + OFF_SAVE_PLAYER);
     if (!player) { if (errOut) *errOut = "Player null"; return Outcome::Done; }
 
-    std::string out = "{\"cmd\":\"list_resources\",\"ok\":true";
+    std::string out = "{\"cmd\":\"list_resources\",\"action\":\"context\",\"ok\":true";
     out += ",\"classId\":";       out += std::to_string(getInt(player, OFF_P_CLASSID));
     out += ",\"day\":";           out += std::to_string(getInt(player, OFF_P_DAY));
     out += ",\"year\":";          out += std::to_string(getInt(player, OFF_P_YEAR));
@@ -633,7 +634,7 @@ static Outcome handleListMaster(const Event& ev, const char** errOut)
         master = Il2Cpp::invoke(mCur, save, nullptr, &exc);
     }
 
-    std::string out = "{\"cmd\":\"list_master\",\"ok\":true,\"master\":";
+    std::string out = "{\"cmd\":\"list_master\",\"action\":\"context\",\"ok\":true,\"master\":";
     if (!master)
     {
         out += "null}";
@@ -799,9 +800,10 @@ static Outcome handleBurnoutRnd(const Event& ev, const char** errOut)
 
 // ============================================================
 // out_of_burnout_monster[;cardId=N|name=<имя>][;seed=N][;scope=...]
-// MonsterCard.OutOfBurnout() + немедленная разблокировка
-// (locked=false, lockedTimeRemaining=0), чтобы не ждать недельного тика.
-// Без явного таргета - случайный из выгоревших.
+// Снимает выгорание и/или разблокирует карточку.
+// OutOfBurnout() вызывается только при inBurnout=true.
+// vocationalTraining=true повторяет недельный тик: UpgradeLevel(2, false).
+// Без явного таргета - случайный из выгоревших или заблокированных.
 // ============================================================
 static Outcome handleOutOfBurnout(const Event& ev, const char** errOut)
 {
@@ -820,29 +822,52 @@ static Outcome handleOutOfBurnout(const Event& ev, const char** errOut)
         int n = collectMonsterCards(save, ev.getArg("scope", "all"), arr, COLLECT_CAP);
         CardRef cand[COLLECT_CAP]; int cn = 0;
         for (int i = 0; i < n; ++i)
-            if (getBool(arr[i].card, OFF_MCARD_BURNOUT))
+            if (getBool(arr[i].card, OFF_MCARD_BURNOUT) || getBool(arr[i].card, OFF_CARD_LOCKED))
                 cand[cn++] = arr[i];
-        if (cn == 0) { if (errOut) *errOut = "no monster in burnout"; return Outcome::Done; }
+        if (cn == 0) { if (errOut) *errOut = "no monster in burnout or locked"; return Outcome::Done; }
 
         int k = pickIndex(cn, ev.getArgInt("seed", -1));
         card  = cand[k].card;
         scope = cand[k].scope;
     }
 
+    void* mon = monsterPtrOf(card);
     bool wasBurnout = getBool(card, OFF_MCARD_BURNOUT) != 0;
+    bool wasLocked = getBool(card, OFF_CARD_LOCKED) != 0;
+    bool wasVocationalTraining = getBool(card, OFF_CARD_VOCATIONAL) != 0;
+
+    MethodInfo* mUpgrade = nullptr;
+    if (wasVocationalTraining)
+    {
+        if (!mon) { if (errOut) *errOut = "card has no monster"; return Outcome::Done; }
+        Il2CppClass* monCls = Il2Cpp::objectGetClass(mon);
+        mUpgrade = monCls ? Il2Cpp::methodFromName(monCls, "UpgradeLevel", 2) : nullptr;
+        if (!mUpgrade) { if (errOut) *errOut = "Monster.UpgradeLevel not found"; return Outcome::Done; }
+    }
 
     void* exc = nullptr;
-    if (!invokeCardVoid(card, "OutOfBurnout", 0, 0, &exc) || exc)
+    if (wasBurnout && (!invokeCardVoid(card, "OutOfBurnout", 0, 0, &exc) || exc))
     { if (errOut) *errOut = "OutOfBurnout not found/threw"; return Outcome::Done; }
 
-    // Managed-метод чистит только inBurnout/motivation; разблокировку делаем сами,
-    // иначе монстр останется locked до DecreaseCardsLockedTimeRemaining (тик раз в неделю).
+    if (wasVocationalTraining)
+    {
+        int32_t nbLvl = 2;
+        int32_t isForTooltip = 0;
+        void* upgradeParams[2] = { &nbLvl, &isForTooltip };
+        void* upgradeExc = nullptr;
+        Il2Cpp::invoke(mUpgrade, mon, upgradeParams, &upgradeExc);
+        if (upgradeExc) { if (errOut) *errOut = "Monster.UpgradeLevel threw"; return Outcome::Done; }
+    }
+
+    // Managed-метод OutOfBurnout чистит только inBurnout/motivation.
+    // Разблокировку делаем сами, чтобы не ждать недельного тика.
     setBool(card, OFF_CARD_LOCKED, false);
     setInt (card, OFF_CARD_LOCKEDTIME, 0);
+    setBool(card, OFF_CARD_VOCATIONAL, false);
 
-    void* mon = monsterPtrOf(card);
-    Log::info("out_of_burnout_monster: cardId=%d motivation=%d",
-              getInt(card, OFF_CARD_ID), getInt(card, OFF_MCARD_MOTIVATION));
+    Log::info("out_of_burnout_monster: cardId=%d motivation=%d level=%d wasBurnout=%d wasVocationalTraining=%d",
+              getInt(card, OFF_CARD_ID), getInt(card, OFF_MCARD_MOTIVATION),
+              getInt(mon, OFF_MON_LVL), wasBurnout, wasVocationalTraining);
 
     std::string out = "{\"cmd\":\"out_of_burnout_monster\",\"ok\":true";
     out += ",\"cardId\":";     out += std::to_string(getInt(card, OFF_CARD_ID));
@@ -851,7 +876,10 @@ static Outcome handleOutOfBurnout(const Event& ev, const char** errOut)
     out += ",\"species\":";    out += EventJson::qstr(strField(mon, OFF_MON_NAME));
     out += ",\"scope\":";      out += EventJson::qstr(scope);
     out += ",\"wasBurnout\":"; out += EventJson::boolean(wasBurnout);
+    out += ",\"wasLocked\":"; out += EventJson::boolean(wasLocked);
+    out += ",\"wasVocationalTraining\":"; out += EventJson::boolean(wasVocationalTraining);
     out += ",\"motivation\":"; out += std::to_string(getInt(card, OFF_MCARD_MOTIVATION));
+    out += ",\"lvl\":";        out += std::to_string(getInt(mon, OFF_MON_LVL));
     out += "}";
     EventDispatcher::sendResponse(out);
     return Outcome::Responded;
